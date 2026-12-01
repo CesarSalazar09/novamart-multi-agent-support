@@ -155,7 +155,7 @@ def _read_workflow_state(session_id: str) -> Optional[dict]:
     Read the current WorkflowState for a session.
     """
     table = dynamodb.Table(config.WORKFLOW_STATE_TABLE)
-    response = table.get_item(Key={'session_id': session_id})
+    response = table.get_item(Key={'session_id': session_id}, ConsistentRead=True)
     return response.get('Item')
 
 
@@ -898,6 +898,7 @@ If a request covers several topics, call every relevant specialist (respecting t
 rules above) before the communication agent.
 
 CRITICAL
+- Do not write any text before or between tool calls - only call the tools.
 - NEVER write the customer-facing response yourself - not even partially - and never
   do calculations yourself. The communication agent does that.
 - route_to_communication_agent must be your very LAST tool call - no exceptions.
