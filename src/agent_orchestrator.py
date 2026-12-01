@@ -57,6 +57,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # Strands Agents SDK - see: https://github.com/strands-agents/sdk-python
 from strands import Agent
 from strands.models import BedrockModel
+from strands.hooks import BeforeInvocationEvent
+from strands.tools.executors import SequentialToolExecutor
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
@@ -898,6 +900,8 @@ If a request covers several topics, call every relevant specialist (respecting t
 rules above) before the communication agent.
 
 CRITICAL
+- Call ONE tool at a time and wait for its result before calling the next one.
+  Never call route_to_communication_agent in the same step as another tool.
 - Do not write any text before or between tool calls - only call the tools.
 - NEVER write the customer-facing response yourself - not even partially - and never
   do calculations yourself. The communication agent does that.
@@ -1051,7 +1055,7 @@ CRITICAL
                 return f"Session {session_id} already exists - continuing with the existing WorkflowState."
             raise
 
-    return Agent(
+    orchestrator = Agent(
         name='OrchestratorAgent',
         model=model,
         system_prompt=system_prompt,
@@ -1062,7 +1066,27 @@ CRITICAL
             route_to_refund_agent,
             route_to_communication_agent,
         ],
+        # Routing steps depend on each other (the communication agent must read the
+        # findings of the previous agents), so tools run one at a time, in order -
+        # Strands runs multiple tool calls concurrently by default
+        tool_executor=SequentialToolExecutor(),
     )
+
+    def _start_each_request_clean(event: BeforeInvocationEvent) -> None:
+        """
+        Clear the orchestrator's conversation history before every new request.
+
+        The agent graph is built once and reused for every customer (see run_serve),
+        so without this the orchestrator would carry previous customers' messages
+        into each request: a privacy leak, a growing token cost, and extra context
+        for the guardrail to evaluate. Session context lives in the DynamoDB
+        WorkflowState instead. The hook fires before the new request is appended,
+        so only old turns are removed.
+        """
+        event.agent.messages.clear()
+
+    orchestrator.hooks.add_callback(BeforeInvocationEvent, _start_each_request_clean)
+    return orchestrator
 
 
 # ═══════════════════════════════════════════════════════
