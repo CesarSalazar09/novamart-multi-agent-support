@@ -571,7 +571,6 @@ Do not address the customer and do not add closing remarks."""
 # ───────────────────────────────────────────────────────
 #  2.C - POLICY AGENT - MULTI-AGENT RAG
 # ───────────────────────────────────────────────────────
-
 def build_policy_agent() -> Agent:
     """
     Build the Policy Agent - a multi-agent RAG system.
@@ -581,34 +580,77 @@ def build_policy_agent() -> Agent:
     the combined results into a complete, grounded policy answer.
     """
 
-    # TODO: Build ReturnsPolicyRetrieverAgent
+    retriever_prompt_template = """You are the {domain}PolicyRetrieverAgent for NovaMart.
+Your ONLY job is to retrieve passages from the {domain} policy knowledge base.
+
+1. Call {tool_name} exactly once, passing the user's question as the query.
+2. Return the retrieved passages VERBATIM, including their sources.
+3. Do not answer the question, summarize, interpret or add any information.
+4. If the tool finds no passages, reply exactly: "No relevant {domain} policy passages found." """
+
+    def _build_retriever(domain: str, retrieval_tool) -> Agent:
+        """Build one retriever sub-agent: deterministic model + a single KB tool."""
+        return Agent(
+            name=f'{domain}PolicyRetrieverAgent',
+            model=BedrockModel(
+                model_id=config.WORKER_MODEL_ID,
+                region_name=config.AWS_REGION,
+                temperature=0.0,              # deterministic retrieval
+            ),
+            system_prompt=retriever_prompt_template.format(
+                domain=domain, tool_name=retrieval_tool.tool_name),
+            tools=[retrieval_tool],
+        )
+
+    # ── Retriever 1: Returns ─────────────────────────────────────────────
     @tool
     def retrieve_returns_policy(query: str) -> str:
-        """Retrieve relevant passages from the Returns Policy knowledge base."""
-        pass
+        """
+        Retrieve relevant passages from the Returns Policy knowledge base.
 
-    # Create the ReturnsPolicyRetrieverAgent with the tool above
-    pass
+        Args:
+            query: The policy question to search for
 
-    # TODO: Build ShippingPolicyRetrieverAgent
+        Returns:
+            Formatted passages with relevance scores and S3 sources
+        """
+        return format_kb_results(retrieve_from_knowledge_base(config.RETURNS_KB_ID, query))
+
+    returns_retriever = _build_retriever('Returns', retrieve_returns_policy)
+
+    # ── Retriever 2: Shipping ────────────────────────────────────────────
     @tool
     def retrieve_shipping_policy(query: str) -> str:
-        """Retrieve relevant passages from the Shipping Policy knowledge base."""
-        pass
+        """
+        Retrieve relevant passages from the Shipping Policy knowledge base.
 
-    # Create the ShippingPolicyRetrieverAgent with the tool above
-    pass
+        Args:
+            query: The policy question to search for
 
-    # TODO: Build WarrantyPolicyRetrieverAgent
+        Returns:
+            Formatted passages with relevance scores and S3 sources
+        """
+        return format_kb_results(retrieve_from_knowledge_base(config.SHIPPING_KB_ID, query))
+
+    shipping_retriever = _build_retriever('Shipping', retrieve_shipping_policy)
+
+    # ── Retriever 3: Warranty ────────────────────────────────────────────
     @tool
     def retrieve_warranty_policy(query: str) -> str:
-        """Retrieve relevant passages from the Warranty Policy knowledge base."""
-        pass
+        """
+        Retrieve relevant passages from the Warranty Policy knowledge base.
 
-    # Create the WarrantyPolicyRetrieverAgent with the tool above
-    pass
+        Args:
+            query: The policy question to search for
 
-    # TODO: Implement search_all_policies - parallel RAG retrieval tool
+        Returns:
+            Formatted passages with relevance scores and S3 sources
+        """
+        return format_kb_results(retrieve_from_knowledge_base(config.WARRANTY_KB_ID, query))
+
+    warranty_retriever = _build_retriever('Warranty', retrieve_warranty_policy)
+
+    # ── Parallel fan-out tool ────────────────────────────────────────────
     @tool
     def search_all_policies(query: str) -> str:
         """
@@ -623,8 +665,11 @@ def build_policy_agent() -> Agent:
         Returns:
             Combined policy passages from all three knowledge bases
         """
-        # Build a dict mapping domain names to their retriever agents
-        # e.g. {'Returns': returns_retriever, 'Shipping': shipping_retriever, ...}
+        retrievers = {
+            'Returns':  returns_retriever,
+            'Shipping': shipping_retriever,
+            'Warranty': warranty_retriever,
+        }
 
         # ── Trace: show parallel KB dispatch to learners ──────────────────
         trace.kb_start({
@@ -633,7 +678,6 @@ def build_policy_agent() -> Agent:
             'Warranty': config.WARRANTY_KB_ID,
         })
 
-        # Define a helper to run one retriever sub-agent
         def _run_retriever(domain: str, agent, query: str) -> tuple:
             """
             Run one retriever sub-agent and return (domain, result_text).
@@ -647,67 +691,74 @@ def build_policy_agent() -> Agent:
             Results are returned as values and printed cleanly and
             sequentially by trace.kb_result() after all futures join.
             """
-            pass
+            agent.messages = []   # each retrieval is independent: no history between requests
+            try:
+                return domain, str(agent(query))
+            except Exception as exc:
+                return domain, f"[{domain} retrieval failed: {exc}]"
 
-        # Use ThreadPoolExecutor to run all three retrievers in parallel
-        # Collect results into a dict: {'Returns': '...', 'Shipping': '...', ...}
+        # Fan out: the three retrievers run at the same time, one thread each
+        results = {}
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            futures = {
+                executor.submit(_run_retriever, domain, agent, query): domain
+                for domain, agent in retrievers.items()
+            }
+            for future in as_completed(futures):   # yields each one as soon as it finishes
+                domain, text = future.result()
+                results[domain] = text
 
         # ── Trace: all KBs responded - print each result sequentially ─────
-        # trace.kb_done(len(retrievers))
-        # for domain in ['Returns', 'Shipping', 'Warranty']:
-        #     trace.kb_result(domain, results.get(domain, '[No results]'))
+        trace.kb_done(len(retrievers))
+        for domain in ['Returns', 'Shipping', 'Warranty']:
+            trace.kb_result(domain, results.get(domain, '[No results]'))
 
-        # Combine results from all three domains and return
-        pass
+        # Fixed order in the output, regardless of which thread finished first
+        return "\n\n".join(
+            f"=== {domain.upper()} POLICY KNOWLEDGE BASE ===\n{results.get(domain, '[No results]')}"
+            for domain in ['Returns', 'Shipping', 'Warranty']
+        )
 
-    # TODO: Create a BedrockModel for the PolicyAgent coordinator
-    pass
+    # ── PolicyAgent coordinator ──────────────────────────────────────────
+    model = BedrockModel(
+        model_id=config.WORKER_MODEL_ID,
+        region_name=config.AWS_REGION,
+        temperature=0.2,                     # some flexibility to synthesize 3 sources
+    )
 
-    # TODO: System prompt for PolicyAgent coordinator
-    pass
+    system_prompt = """You are the PolicyAgent for NovaMart customer support.
+You answer questions about NovaMart policies (returns, shipping, warranty and
+customer tiers) using ONLY passages retrieved from NovaMart's knowledge bases.
 
-    # TODO: Instantiate and return the PolicyAgent coordinator
-    pass
+PROCESS
+1. ALWAYS call search_all_policies FIRST, with the customer's policy question.
+   It searches the Returns, Shipping and Warranty knowledge bases in parallel.
+2. Synthesize a single grounded answer from the retrieved passages:
+   - Use only the passages that are relevant to the question; ignore the rest.
+   - The same passage (e.g. the customer tier document) can appear in several
+     knowledge bases: use it once, do not repeat it.
+   - Mention which policy each fact comes from (Returns, Shipping or Warranty policy).
+3. If the passages do not contain the answer, say clearly that the policy
+   documents do not cover it. NEVER invent rules, numbers or timelines.
+
+LIMITS
+- You only know policy text. You do NOT know anything about a specific customer's
+  orders or account and you do NOT make refund decisions.
+
+OUTPUT
+Your report is read by other agents, not by the customer. Write a concise factual
+summary in the third person. Do not address the customer."""
+
+    return Agent(
+        name='PolicyAgent',
+        model=model,
+        system_prompt=system_prompt,
+        tools=[search_all_policies],
+    )
 
 
 # ───────────────────────────────────────────────────────
 #  2.D - COMMUNICATION AGENT
-# ───────────────────────────────────────────────────────
-
-def build_communication_agent() -> Agent:
-    """
-    Build the Communication Agent.
-
-    Drafts the final customer-facing message by reading the full WorkflowState
-    and composing a coherent, empathetic response.
-    """
-
-    # TODO: Create a BedrockModel
-    pass
-
-    # TODO: System prompt for the Communication Agent
-    pass
-
-    # TODO: Implement get_full_workflow_context
-    @tool
-    def get_full_workflow_context(session_id: str) -> dict:
-        """
-        Read the complete WorkflowState to access all findings from previous agents.
-
-        Args:
-            session_id: The current session identifier
-
-        Returns:
-            Full WorkflowState dict (inventory_agent, policy_agent, refund_agent)
-        """
-        pass
-
-    # TODO: Instantiate and return the Agent
-    pass
-
-
-# ───────────────────────────────────────────────────────
-#  2.E - ORCHESTRATOR AGENT
 # ───────────────────────────────────────────────────────
 
 def build_communication_agent() -> Agent:
@@ -798,6 +849,220 @@ STYLE
         system_prompt=system_prompt,
         tools=[get_full_workflow_context],
     )
+
+
+# ───────────────────────────────────────────────────────
+#  2.E - ORCHESTRATOR AGENT
+# ───────────────────────────────────────────────────────
+
+def build_orchestrator_agent(
+    inventory_agent:      Agent,
+    refund_agent:         Agent,
+    policy_agent:         Agent,
+    communication_agent:  Agent,
+) -> Agent:
+    """
+    Build the Orchestrator Agent that routes requests and manages WorkflowState.
+    """
+
+    # Orchestrator model: Claude Haiku 4.5 - fast and cost-efficient; temperature 0.0
+    # because routing must be deterministic
+    model = BedrockModel(
+        model_id=config.ORCHESTRATOR_MODEL_ID,
+        region_name=config.AWS_REGION,
+        temperature=0.0,
+    )
+
+    system_prompt = """You are the OrchestratorAgent for NovaMart customer support.
+You ROUTE customer requests to specialist agents. You NEVER answer the customer yourself.
+
+Every request starts with "[Session ID: <id>] [Customer ID: <id>]" followed by the
+customer's message. Extract both IDs and pass them unchanged to your tools.
+
+ROUTING RULES - follow them strictly:
+RULE 1 - Every request, always: call initialize_session FIRST.
+RULE 2 - Order status, return or refund requests: call route_to_inventory_agent FIRST.
+         Then, if the customer asks for a return or a refund, call route_to_refund_agent.
+         Never call route_to_refund_agent before route_to_inventory_agent.
+RULE 3 - Questions about what a policy says (return windows, shipping rates,
+         warranty terms): call route_to_policy_agent.
+RULE 4 - Account questions ("what is my tier?", "am I premium?"): call
+         route_to_inventory_agent. NEVER use the policy agent for these - it only
+         knows policy text, not customer data.
+RULE 5 - Math or calculation questions (prices, discounts, totals): do NOT call the
+         inventory, policy or refund agents - go straight to route_to_communication_agent.
+RULE 6 - Every request, always, as the LAST step: call route_to_communication_agent
+         to compose the final reply.
+
+If a request covers several topics, call every relevant specialist (respecting the
+rules above) before the communication agent.
+
+CRITICAL
+- NEVER write the customer-facing response yourself - not even partially - and never
+  do calculations yourself. The communication agent does that.
+- route_to_communication_agent must be your very LAST tool call - no exceptions.
+- After it returns, reply with its text EXACTLY as returned: no changes, no additions."""
+
+    # Each routing tool follows the same pattern:
+    #   1. read the current WorkflowState  (_read_workflow_state)
+    #   2. invoke the worker agent
+    #   3. write its result back with optimistic locking
+    #      (_update_workflow_state(session_id, {'<column>': text}, expected_version))
+
+    @tool
+    def route_to_inventory_agent(session_id: str, customer_id: str, request: str) -> str:
+        """
+        Route an order-related request to the Inventory Agent to gather order facts.
+        Call this FIRST for any request involving order status, history, or returns.
+
+        Args:
+            session_id:  The current session identifier (from the customer request)
+            customer_id: The customer's unique identifier
+            request:     The customer's original request
+
+        Returns:
+            Inventory facts retrieved by the InventoryAgent
+        """
+        # 1. Read the current state and remember its version (optimistic locking token)
+        state = _read_workflow_state(session_id)
+        if not state:
+            return f"Session {session_id} is not initialized. Call initialize_session first."
+        old_version = int(state['version'])
+
+        # 2. Invoke the worker (fresh history: session memory lives in WorkflowState)
+        trace.step_start('inventory_agent')
+        inventory_agent.messages = []
+        result = _strip_xml_tags(str(inventory_agent(
+            f"[Session ID: {session_id}] [Customer ID: {customer_id}] {request}")))
+
+        # 3. Write the findings to the inventory_agent column with the expected version
+        _update_workflow_state(session_id, {'inventory_agent': result}, old_version)
+        trace.step_done('inventory_agent', old_version)
+        return result
+
+    @tool
+    def route_to_policy_agent(session_id: str, request: str) -> str:
+        """
+        Route a policy question to the Policy Agent (multi-agent RAG).
+        Call this for questions about return policies, shipping, or warranties.
+
+        Args:
+            session_id: The current session identifier
+            request:    The customer's policy question
+
+        Returns:
+            Policy information retrieved and synthesized by PolicyAgent
+        """
+        state = _read_workflow_state(session_id)
+        if not state:
+            return f"Session {session_id} is not initialized. Call initialize_session first."
+        old_version = int(state['version'])
+
+        trace.step_start('policy_agent')
+        policy_agent.messages = []
+        result = _strip_xml_tags(str(policy_agent(request)))
+
+        _update_workflow_state(session_id, {'policy_agent': result}, old_version)
+        trace.step_done('policy_agent', old_version)
+        return result
+
+    @tool
+    def route_to_refund_agent(session_id: str, customer_id: str, request: str) -> str:
+        """
+        Route a return/refund request to the Refund Agent.
+        Call this AFTER route_to_inventory_agent has gathered order facts.
+
+        Args:
+            session_id:  The current session identifier
+            customer_id: The customer's unique identifier
+            request:     The return/refund request
+
+        Returns:
+            Refund decision from the RefundAgent
+        """
+        state = _read_workflow_state(session_id)
+        if not state:
+            return f"Session {session_id} is not initialized. Call initialize_session first."
+        # Enforce routing rule 2 in code: the RefundAgent needs the inventory facts
+        if not state.get('inventory_agent'):
+            return ("No inventory facts found for this session. "
+                    "Call route_to_inventory_agent first, then call route_to_refund_agent again.")
+        old_version = int(state['version'])
+
+        trace.step_start('refund_agent')
+        refund_agent.messages = []
+        result = _strip_xml_tags(str(refund_agent(
+            f"[Session ID: {session_id}] [Customer ID: {customer_id}] {request}")))
+
+        _update_workflow_state(session_id, {'refund_agent': result}, old_version)
+        trace.step_done('refund_agent', old_version)
+        return result
+
+    @tool
+    def route_to_communication_agent(session_id: str, customer_id: str,
+                                     original_request: str) -> str:
+        """
+        Route to the Communication Agent to compose the final customer response.
+        Call this LAST - after all relevant worker agents have run.
+
+        Args:
+            session_id:       The current session identifier
+            customer_id:      The customer's unique identifier
+            original_request: The customer's original message
+
+        Returns:
+            Final customer-facing response drafted by CommunicationAgent
+        """
+        state = _read_workflow_state(session_id)
+        if not state:
+            return f"Session {session_id} is not initialized. Call initialize_session first."
+        old_version = int(state['version'])
+
+        trace.step_start('communication_agent')
+        communication_agent.messages = []
+        result = _strip_xml_tags(str(communication_agent(
+            f"[Session ID: {session_id}] [Customer ID: {customer_id}] {original_request}")))
+
+        _update_workflow_state(session_id, {'communication_agent': result}, old_version)
+        trace.step_done('communication_agent', old_version)
+        return result
+
+    @tool
+    def initialize_session(session_id: str, customer_id: str) -> str:
+        """
+        Create a blank WorkflowState record at the start of each new session.
+        Call this at the VERY BEGINNING of processing every customer request.
+
+        Args:
+            session_id:  A unique identifier for this session
+            customer_id: The customer's identifier
+
+        Returns:
+            Confirmation that the session was initialized
+        """
+        try:
+            _create_workflow_state(session_id, customer_id)
+            return (f"Session {session_id} initialized for customer {customer_id} "
+                    "(WorkflowState version 0).")
+        except ClientError as e:
+            # Idempotent: in a multi-turn chat the session already exists - reuse it
+            if e.response['Error']['Code'] == 'ConditionalCheckFailedException':
+                return f"Session {session_id} already exists - continuing with the existing WorkflowState."
+            raise
+
+    return Agent(
+        name='OrchestratorAgent',
+        model=model,
+        system_prompt=system_prompt,
+        tools=[
+            initialize_session,
+            route_to_inventory_agent,
+            route_to_policy_agent,
+            route_to_refund_agent,
+            route_to_communication_agent,
+        ],
+    )
+
 
 # ═══════════════════════════════════════════════════════
 #  AGENT GRAPH HELPERS
