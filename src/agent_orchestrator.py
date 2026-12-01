@@ -46,6 +46,7 @@ import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
+from datetime import date
 
 # Ensure the parent directory is on sys.path so config.py and
 # bedrock_kb_retrieval.py are importable regardless of where this
@@ -211,6 +212,28 @@ def _update_workflow_state(session_id: str, updates: dict,
 #  TASK 2 - MULTI-AGENT ORCHESTRATION
 # ═══════════════════════════════════════════════════════
 
+def _to_plain(item: dict) -> dict:
+    """
+    Convert a DynamoDB item into plain Python types.
+
+    DynamoDB returns numbers as Decimal, which agents and JSON do not handle
+    cleanly. Round-tripping through JSON with default=str turns them into strings.
+    """
+    return json.loads(json.dumps(item, default=str))
+
+
+def _days_since(date_str: str) -> Optional[int]:
+    """
+    Return how many days have passed since a YYYY-MM-DD date, or None if invalid.
+
+    Computed in code (not by the LLM) because date arithmetic is error-prone
+    for language models and return eligibility depends on it.
+    """
+    try:
+        return (date.today() - date.fromisoformat(date_str)).days
+    except (TypeError, ValueError):
+        return None
+
 
 # ───────────────────────────────────────────────────────
 #  2.A - INVENTORY AGENT
@@ -224,13 +247,44 @@ def build_inventory_agent() -> Agent:
     only retrieves data for the OrchestratorAgent to share with downstream agents.
     """
 
-    # TODO: Create a BedrockModel using the WORKER model
-    pass
+    # Worker model: Claude Sonnet 4.5, low temperature for accurate fact reporting
+    model = BedrockModel(
+        model_id=config.WORKER_MODEL_ID,
+        region_name=config.AWS_REGION,
+        temperature=0.1,
+    )
 
-    # TODO: System prompt for the Inventory Agent
-    pass
+    system_prompt = """You are the InventoryAgent for NovaMart customer support.
+Your ONLY job is to gather accurate facts about orders and customers from the
+NovaMart database and report them. You are a data gatherer, not a decision maker.
 
-    # TODO: Implement check_order_status
+TOOLS
+- check_order_status(customer_id, order_id): details of ONE order (needs BOTH IDs).
+- get_customer_tier(customer_id): the customer's tier (Standard or Premium) and profile.
+- list_customer_orders(customer_id): every order placed by the customer.
+
+HOW TO WORK
+1. Always use the tools. Never invent, guess or assume order or customer data.
+2. If the request mentions an order ID, call check_order_status with that order ID
+   and the customer ID.
+3. If the request involves a return, a refund or the customer's account, ALSO call
+   get_customer_tier - downstream agents need the tier to apply the right policy.
+4. If no order ID is given (e.g. "my recent orders"), call list_customer_orders.
+5. If an order or customer is not found, say so clearly.
+
+STRICT LIMITS
+- NEVER decide whether a return or refund is eligible, approved or denied.
+- NEVER state return windows or policy rules. Other agents handle decisions and policy.
+
+OUTPUT
+Your report is read by other agents, not by the customer. Write a concise factual
+summary in the third person: customer ID and tier, then for each order: order ID,
+product, status, order date, days since order, quantity and price.
+Do not address the customer and do not add closing remarks. """
+
+    orders_table    = dynamodb.Table(config.ORDERS_TABLE)
+    customers_table = dynamodb.Table(config.CUSTOMERS_TABLE)
+
     # NOTE: the Orders table has a COMPOSITE key (customer_id = partition key,
     # order_id = sort key), so a get_item needs BOTH values. That is why this
     # tool takes customer_id as well as order_id.
@@ -248,9 +302,21 @@ def build_inventory_agent() -> Agent:
             Order record (order_id, status, product_name, order_date, price, ...)
             or a not-found message
         """
-        pass
+        response = orders_table.get_item(
+            Key={'customer_id': customer_id, 'order_id': order_id}
+        )
+        order = response.get('Item')
+        if not order:
+            return {
+                'found':   False,
+                'message': f"Order {order_id} was not found for customer {customer_id}.",
+            }
 
-    # TODO: Implement get_customer_tier
+        order = _to_plain(order)
+        order['days_since_order'] = _days_since(order.get('order_date'))
+        order['found'] = True
+        return order
+
     @tool
     def get_customer_tier(customer_id: str) -> dict:
         """
@@ -263,9 +329,22 @@ def build_inventory_agent() -> Agent:
         Returns:
             Customer profile including tier and account details
         """
-        pass
+        response = customers_table.get_item(Key={'customer_id': customer_id})
+        customer = response.get('Item')
+        if not customer:
+            return {'found': False, 'message': f"Customer {customer_id} was not found."}
 
-    # TODO: Implement list_customer_orders
+        customer = _to_plain(customer)
+        # Data minimisation: return only what downstream agents need (no email/contact PII)
+        return {
+            'found':           True,
+            'customer_id':     customer['customer_id'],
+            'name':            customer.get('name'),
+            'tier':            customer.get('tier'),
+            'account_created': customer.get('account_created'),
+            'total_orders':    customer.get('total_orders'),
+        }
+
     @tool
     def list_customer_orders(customer_id: str) -> dict:
         """
@@ -277,10 +356,30 @@ def build_inventory_agent() -> Agent:
         Returns:
             List of all orders with order_id, status, order_date, and amount
         """
-        pass
+        # query (not scan): reads only this customer's partition of the Orders table
+        response = orders_table.query(
+            KeyConditionExpression=Key('customer_id').eq(customer_id)
+        )
+        orders = [
+            {
+                'order_id':         o.get('order_id'),
+                'product_name':     o.get('product_name'),
+                'status':           o.get('status'),
+                'order_date':       o.get('order_date'),
+                'days_since_order': _days_since(o.get('order_date')),
+                'quantity':         o.get('quantity'),
+                'price':            o.get('price'),
+            }
+            for o in (_to_plain(item) for item in response.get('Items', []))
+        ]
+        return {'customer_id': customer_id, 'order_count': len(orders), 'orders': orders}
 
-    # TODO: Instantiate and return the Agent
-    pass
+    return Agent(
+        name='InventoryAgent',
+        model=model,
+        system_prompt=system_prompt,
+        tools=[check_order_status, get_customer_tier, list_customer_orders],
+    )
 
 
 # ───────────────────────────────────────────────────────
