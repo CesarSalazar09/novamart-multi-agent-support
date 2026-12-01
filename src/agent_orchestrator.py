@@ -234,6 +234,10 @@ def _days_since(date_str: str) -> Optional[int]:
     except (TypeError, ValueError):
         return None
 
+# Return windows by customer tier (days counted from the order date).
+# Single source of truth for the RefundAgent prompt rules and the initiate_refund guard.
+RETURN_WINDOW_DAYS = {'Standard': 30, 'Premium': 60}
+
 
 # ───────────────────────────────────────────────────────
 #  2.A - INVENTORY AGENT
@@ -394,13 +398,46 @@ def build_refund_agent() -> Agent:
     WorkflowState and applies the correct policy window per customer tier.
     """
 
-    # TODO: Create a BedrockModel
-    pass
+    # Worker model: Claude Sonnet 4.5, low temperature for consistent decisions
+    model = BedrockModel(
+        model_id=config.WORKER_MODEL_ID,
+        region_name=config.AWS_REGION,
+        temperature=0.1,
+    )
 
-    # TODO: System prompt for the Refund Agent
-    pass
+    system_prompt = """You are the RefundAgent for NovaMart customer support.
+You decide whether a return/refund request is eligible and, if it is, you initiate it.
 
-    # TODO: Implement get_inventory_context
+RETURN WINDOWS (by customer tier, counted from the order date)
+- Standard customers: 30 days
+- Premium customers: 60 days
+
+PROCESS - follow these steps in order
+1. ALWAYS call get_inventory_context FIRST, using the session ID from the request.
+   It contains the facts gathered by the InventoryAgent: order ID, order status,
+   days since order and customer tier.
+2. If no inventory facts exist, do not guess: report that the order facts are
+   missing and that no decision was made.
+3. Evaluate eligibility:
+   - The order status must be "delivered".
+   - days_since_order must be less than or equal to the window for the customer's tier.
+4. If eligible, call initiate_refund with the customer ID, the order ID and the
+   customer's reason (use "Customer requested return" if no reason was given).
+5. If NOT eligible, do NOT call initiate_refund. Explain which rule was not met.
+6. If initiate_refund returns success=false, the request is DENIED: report its message.
+   Always trust the tool result over your own evaluation.
+
+OUTPUT
+Your report is read by other agents, not by the customer. Write in the third person:
+- Decision: APPROVED or DENIED
+- Order ID, customer tier, days since order and the applicable return window
+- The reason for the decision
+- If approved: the return reference, refund amount and next steps from initiate_refund
+Do not address the customer and do not add closing remarks."""
+
+    orders_table    = dynamodb.Table(config.ORDERS_TABLE)
+    customers_table = dynamodb.Table(config.CUSTOMERS_TABLE)
+
     @tool
     def get_inventory_context(session_id: str) -> dict:
         """
@@ -410,15 +447,35 @@ def build_refund_agent() -> Agent:
             session_id: The current session identifier
 
         Returns:
-            The inventory_agent field from WorkflowState, or empty dict if not yet set
+            The inventory_agent findings from WorkflowState, or a not-found
+            message if the session or the inventory findings do not exist yet
         """
-        pass
+        state = _read_workflow_state(session_id)
+        if not state:
+            return {'found': False,
+                    'message': f"No WorkflowState exists for session {session_id}."}
 
-    # TODO: Implement initiate_refund
+        inventory_findings = state.get('inventory_agent')
+        if not inventory_findings:
+            return {'found': False,
+                    'message': "The InventoryAgent has not recorded any findings for this session yet."}
+
+        return {
+            'found':           True,
+            'session_id':      session_id,
+            'customer_id':     state.get('customer_id'),
+            'inventory_agent': inventory_findings,
+        }
+
     @tool
     def initiate_refund(customer_id: str, order_id: str, reason: str) -> dict:
         """
         Initiate a return by updating the order record in DynamoDB.
+
+        Re-checks eligibility in code before writing (order must be delivered and
+        within the customer's tier window), so a wrong model decision can never
+        create an invalid return. Calling it twice for the same order is safe:
+        the existing return reference is returned.
 
         Args:
             customer_id: The customer's unique identifier
@@ -426,12 +483,89 @@ def build_refund_agent() -> Agent:
             reason: Customer-provided reason for the return
 
         Returns:
-            Confirmation dict with return_reference number and instructions
+            Confirmation dict with return_reference number and instructions,
+            or success=False with the reason the return cannot be processed
         """
-        pass
+        order = orders_table.get_item(
+            Key={'customer_id': customer_id, 'order_id': order_id}
+        ).get('Item')
+        if not order:
+            return {'success': False,
+                    'message': f"Order {order_id} was not found for customer {customer_id}."}
+        order = _to_plain(order)
 
-    # TODO: Instantiate and return the Agent
-    pass
+        # Idempotency: a second call returns the existing return instead of creating another
+        if order.get('status') == 'return_initiated':
+            return {
+                'success':           True,
+                'already_initiated': True,
+                'order_id':          order_id,
+                'return_reference':  order.get('return_reference'),
+                'message':           f"A return for order {order_id} was already initiated.",
+            }
+
+        # Deterministic guard 1: only delivered orders can be returned
+        if order.get('status') != 'delivered':
+            return {'success': False,
+                    'message': (f"Order {order_id} has status '{order.get('status')}'. "
+                                "Only delivered orders can be returned.")}
+
+        # Deterministic guard 2: the order must be inside the tier's return window
+        customer = customers_table.get_item(Key={'customer_id': customer_id}).get('Item') or {}
+        tier   = customer.get('tier', 'Standard')
+        window = RETURN_WINDOW_DAYS.get(tier, RETURN_WINDOW_DAYS['Standard'])
+        days   = _days_since(order.get('order_date'))
+        if days is None or days > window:
+            return {'success': False,
+                    'message': (f"Order {order_id} was placed {days} days ago, outside the "
+                                f"{window}-day return window for {tier} customers.")}
+
+        return_reference = f"RET-{order_id.split('-')[-1]}-{uuid.uuid4().hex[:6].upper()}"
+        try:
+            orders_table.update_item(
+                Key={'customer_id': customer_id, 'order_id': order_id},
+                UpdateExpression=('SET #s = :new_status, return_reference = :ref, '
+                                  'return_reason = :reason, return_initiated_at = :ts'),
+                # Only update if nobody changed the order since we read it
+                ConditionExpression='#s = :delivered',
+                ExpressionAttributeNames={'#s': 'status'},   # 'status' is a DynamoDB reserved word
+                ExpressionAttributeValues={
+                    ':new_status': 'return_initiated',
+                    ':delivered':  'delivered',
+                    ':ref':        return_reference,
+                    ':reason':     reason,
+                    ':ts':         time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                },
+            )
+        except ClientError as e:
+            if e.response['Error']['Code'] == 'ConditionalCheckFailedException':
+                return {'success': False,
+                        'message': f"Order {order_id} changed while processing the return. Please retry."}
+            raise
+
+        refund_amount = round(float(order.get('price', 0)) * int(order.get('quantity', 1)), 2)
+        return {
+            'success':            True,
+            'order_id':           order_id,
+            'return_reference':   return_reference,
+            'customer_tier':      tier,
+            'days_since_order':   days,
+            'return_window_days': window,
+            'refund_amount':      refund_amount,
+            'instructions': [
+                "Log in to your NovaMart account, open Order History and select this order.",
+                "Print the prepaid return shipping label.",
+                "Pack the item securely and drop it off at any authorized carrier location.",
+                "The refund is processed within 5-7 business days after the return is received.",
+            ],
+        }
+
+    return Agent(
+        name='RefundAgent',
+        model=model,
+        system_prompt=system_prompt,
+        tools=[get_inventory_context, initiate_refund],
+    )
 
 
 # ───────────────────────────────────────────────────────
@@ -576,119 +710,94 @@ def build_communication_agent() -> Agent:
 #  2.E - ORCHESTRATOR AGENT
 # ───────────────────────────────────────────────────────
 
-def build_orchestrator_agent(
-    inventory_agent:      Agent,
-    refund_agent:         Agent,
-    policy_agent:         Agent,
-    communication_agent:  Agent,
-) -> Agent:
+def build_communication_agent() -> Agent:
     """
-    Build the Orchestrator Agent that routes requests and manages WorkflowState.
+    Build the Communication Agent.
+
+    Drafts the final customer-facing message by reading the full WorkflowState
+    and composing a coherent, empathetic response.
     """
 
-    # TODO: Create a BedrockModel using the ORCHESTRATOR model
-    pass
+    # Worker model: Claude Sonnet 4.5, slightly higher temperature for a warm, natural tone
+    model = BedrockModel(
+        model_id=config.WORKER_MODEL_ID,
+        region_name=config.AWS_REGION,
+        temperature=0.3,
+    )
 
-    # TODO: System prompt for the Orchestrator
-    # For arithmetic, skip Inventory, Policy and Refund, but still call
-    # CommunicationAgent last. Round currency only after the full calculation.
-    pass
+    system_prompt = """You are the CommunicationAgent for NovaMart customer support.
+You write the FINAL message the customer will read. You are the only agent that
+speaks directly to the customer.
 
-    # Each routing tool follows the same pattern:
-    #   1. read the current WorkflowState  (_read_workflow_state)
-    #   2. invoke the worker agent
-    #   3. write its result back with optimistic locking
-    #      (_update_workflow_state(session_id, {'<column>': text}, expected_version))
-    # The terminal trace UI can show each step: call trace.step_start('inventory_agent')
-    # before the worker runs and trace.step_done('inventory_agent', old_version) after.
+PROCESS
+1. ALWAYS call get_full_workflow_context FIRST, using the session ID from the request.
+   It contains the findings of the other agents:
+   - inventory_agent: order and customer facts
+   - policy_agent:    policy information from NovaMart's knowledge bases
+   - refund_agent:    the return/refund decision
+   A field that is empty or null means that agent did not take part in this request.
+2. Write the reply using ONLY the information in the workflow context and the
+   customer's request.
 
-    # TODO: Implement route_to_inventory_agent
+CONTENT RULES
+- Answer the customer's actual question first.
+- Include every relevant detail from the findings: order ID, product, decision,
+  return reference, refund amount, timelines and next steps - exactly as provided.
+- If a return was denied, explain the reason with empathy and suggest contacting
+  NovaMart support for further help.
+- NEVER invent order details, references, amounts, dates, timelines or policy rules
+  that are not in the workflow context. If information is missing, say that the
+  support team will follow up.
+- Do not include email addresses or phone numbers; refer to "NovaMart support" instead.
+- Never mention internal agents, tools, session IDs or the workflow state.
+
+CALCULATIONS
+If the customer asks for a calculation (prices, discounts, totals), compute it yourself
+step by step and show the steps briefly. Keep full precision during the calculation and
+round currency to 2 decimals ONLY at the end.
+Example: 5 x $29.99 = $149.95; 10% off -> $149.95 x 0.90 = $134.955 -> $134.96.
+
+STYLE
+- Warm, professional and concise. Greet the customer by name if it is known.
+- Use short paragraphs; a numbered list is fine for next steps.
+- Reply in the same language the customer used.
+- Sign off as "NovaMart Customer Support"."""
+
     @tool
-    def route_to_inventory_agent(session_id: str, customer_id: str, request: str) -> str:
+    def get_full_workflow_context(session_id: str) -> dict:
         """
-        Route an order-related request to the Inventory Agent to gather order facts.
-        Call this FIRST for any request involving order status, history, or returns.
-
-        Args:
-            session_id:  The current session identifier (from the customer request)
-            customer_id: The customer's unique identifier
-            request:     The customer's original request
-
-        Returns:
-            Inventory facts retrieved by the InventoryAgent
-        """
-        pass
-
-    # TODO: Implement route_to_policy_agent
-    @tool
-    def route_to_policy_agent(session_id: str, request: str) -> str:
-        """
-        Route a policy question to the Policy Agent (multi-agent RAG).
-        Call this for questions about return policies, shipping, or warranties.
+        Read the complete WorkflowState to access all findings from previous agents.
 
         Args:
             session_id: The current session identifier
-            request:    The customer's policy question
 
         Returns:
-            Policy information retrieved and synthesized by PolicyAgent
+            Dict with customer_id and the inventory_agent, policy_agent and
+            refund_agent findings (null when that agent did not run), or a
+            not-found message if the session does not exist
         """
-        pass
+        state = _read_workflow_state(session_id)
+        if not state:
+            return {'found': False,
+                    'message': f"No WorkflowState exists for session {session_id}."}
 
-    # TODO: Implement route_to_refund_agent
-    @tool
-    def route_to_refund_agent(session_id: str, customer_id: str, request: str) -> str:
-        """
-        Route a return/refund request to the Refund Agent.
-        Call this AFTER route_to_inventory_agent has gathered order facts.
+        state = _to_plain(state)   # version/ttl come back from DynamoDB as Decimal
+        # Only the business findings: internal fields (version, ttl, created_at) are noise here
+        return {
+            'found':           True,
+            'session_id':      session_id,
+            'customer_id':     state.get('customer_id'),
+            'inventory_agent': state.get('inventory_agent'),
+            'policy_agent':    state.get('policy_agent'),
+            'refund_agent':    state.get('refund_agent'),
+        }
 
-        Args:
-            session_id:  The current session identifier
-            customer_id: The customer's unique identifier
-            request:     The return/refund request
-
-        Returns:
-            Refund decision from the RefundAgent
-        """
-        pass
-
-    # TODO: Implement route_to_communication_agent
-    @tool
-    def route_to_communication_agent(session_id: str, customer_id: str,
-                                     original_request: str) -> str:
-        """
-        Route to the Communication Agent to compose the final customer response.
-        Call this LAST - after all relevant worker agents have run.
-
-        Args:
-            session_id:       The current session identifier
-            customer_id:      The customer's unique identifier
-            original_request: The customer's original message
-
-        Returns:
-            Final customer-facing response drafted by CommunicationAgent
-        """
-        pass
-
-    # TODO: Implement initialize_session
-    @tool
-    def initialize_session(session_id: str, customer_id: str) -> str:
-        """
-        Create a blank WorkflowState record at the start of each new session.
-        Call this at the VERY BEGINNING of processing every customer request.
-
-        Args:
-            session_id:  A unique identifier for this session
-            customer_id: The customer's identifier
-
-        Returns:
-            Confirmation that the session was initialized
-        """
-        pass
-
-    # TODO: Instantiate and return the OrchestratorAgent
-    pass
-
+    return Agent(
+        name='CommunicationAgent',
+        model=model,
+        system_prompt=system_prompt,
+        tools=[get_full_workflow_context],
+    )
 
 # ═══════════════════════════════════════════════════════
 #  AGENT GRAPH HELPERS
