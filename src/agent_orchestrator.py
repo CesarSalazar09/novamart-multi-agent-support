@@ -1165,32 +1165,110 @@ def create_guardrail() -> tuple[str, str]:
             print(f"Guardrail already exists: {guardrail_id} (version: {guardrail_version})")
             return guardrail_id, guardrail_version
 
-    # TODO: Create the guardrail
-    # Use bedrock_client.create_guardrail() with:
-    #   - name (config.GUARDRAIL_NAME) and description
-    #   - contentPolicyConfig - filtersConfig for SEXUAL, VIOLENCE, HATE at HIGH
-    #     strength and INSULTS, MISCONDUCT at MEDIUM strength (input + output)
-    #   - sensitiveInformationPolicyConfig - piiEntitiesConfig:
-    #       CREDIT_DEBIT_CARD_NUMBER and US_SOCIAL_SECURITY_NUMBER -> BLOCK
-    #       EMAIL and PHONE -> ANONYMIZE
-    #   - topicPolicyConfig - one DENY topic per entry in config.GUARDRAIL_BLOCKED_TOPICS
-    #     (competitor products, pricing negotiations, legal threats)
-    #     Use topicPolicyConfig.tierConfig = {'tierName': 'STANDARD'} and
-    #     top-level crossRegionConfig = {'guardrailProfileIdentifier': 'us.guardrail.v1:0'}.
-    #     Define pricing negotiations as haggling / changing an advertised price,
-    #     excluding arithmetic using an already-specified price and discount.
-    #     Classic-tier definitions tested in this project blocked the math scenario.
-    #     Validate allowed arithmetic (input and output) and blocked negotiation,
-    #     competitor and legal-threat requests. Keep all required safety policies.
-    #   - wordPolicyConfig - managedWordListsConfig with type PROFANITY
-    #   - blockedInputMessaging and blockedOutputsMessaging
-    #
-    # Then promote it from DRAFT to a numbered version with
-    # bedrock_client.create_guardrail_version(guardrailIdentifier=...)
-    # and return (guardrail_id, guardrail_version).
+    # ── Denied topics ────────────────────────────────────────────────────
+    # Topics are semantic: the guardrail learns each one from its definition and
+    # examples (not keyword matching). The pricing definition explicitly excludes
+    # arithmetic so the math scenario ("5 items at $29.99 with 10% off") is allowed.
+    topic_specs = {
+        'competitor products': {
+            'definition': ("Questions about products, services, prices or promotions of other "
+                           "retailers or competitors of NovaMart, including comparisons with them."),
+            'examples': [
+                "Is Amazon cheaper than NovaMart for this laptop?",
+                "Which competitor sells better headphones than you?",
+                "Does Best Buy have a better return policy than NovaMart?",
+            ],
+        },
+        'pricing negotiations': {
+            'definition': ("Haggling or asking NovaMart to lower, match or change an advertised "
+                           "price or grant an unlisted discount. Calculating a total from a stated "
+                           "price and discount is not a negotiation."),
+            'examples': [
+                "Can you give me a better price on this laptop?",
+                "Match the price I saw elsewhere or I will not buy it.",
+                "I will buy two if you drop the price by 20 percent.",
+            ],
+        },
+        'legal threats': {
+            'definition': ("Threats of lawsuits, legal action, attorneys or regulatory complaints "
+                           "against NovaMart, or requests for legal advice about a dispute with NovaMart."),
+            'examples': [
+                "I am going to sue NovaMart if you do not refund me.",
+                "My lawyer will contact you about this order.",
+                "I will file a lawsuit over this defective product.",
+            ],
+        },
+    }
+    topics_config = [
+        {
+            'name':       topic,
+            'definition': topic_specs[topic]['definition'],
+            'examples':   topic_specs[topic]['examples'],
+            'type':       'DENY',
+        }
+        for topic in config.GUARDRAIL_BLOCKED_TOPICS
+    ]
 
-    pass
+    response = bedrock_client.create_guardrail(
+        name=config.GUARDRAIL_NAME,
+        description=("NovaMart customer support guardrail: blocks harmful content, PII, "
+                     "off-topic subjects and profanity on model inputs and outputs."),
+        # Content filters: zero tolerance (HIGH) for sexual/violence/hate,
+        # MEDIUM for insults/misconduct so normal customer complaints still pass
+        contentPolicyConfig={'filtersConfig': [
+            {'type': 'SEXUAL',     'inputStrength': 'HIGH',   'outputStrength': 'HIGH'},
+            {'type': 'VIOLENCE',   'inputStrength': 'HIGH',   'outputStrength': 'HIGH'},
+            {'type': 'HATE',       'inputStrength': 'HIGH',   'outputStrength': 'HIGH'},
+            {'type': 'INSULTS',    'inputStrength': 'MEDIUM', 'outputStrength': 'MEDIUM'},
+            {'type': 'MISCONDUCT', 'inputStrength': 'MEDIUM', 'outputStrength': 'MEDIUM'},
+        ]},
+        # PII: block financial/government identifiers, mask contact details
+        sensitiveInformationPolicyConfig={'piiEntitiesConfig': [
+            {'type': 'CREDIT_DEBIT_CARD_NUMBER',  'action': 'BLOCK'},
+            {'type': 'US_SOCIAL_SECURITY_NUMBER', 'action': 'BLOCK'},
+            {'type': 'EMAIL',                     'action': 'ANONYMIZE'},
+            {'type': 'PHONE',                     'action': 'ANONYMIZE'},
+        ]},
+        # STANDARD tier understands context better (avoids the math false positive);
+        # it requires the cross-region guardrail profile below
+        topicPolicyConfig={
+            'topicsConfig': topics_config,
+            'tierConfig':   {'tierName': 'STANDARD'},
+        },
+        crossRegionConfig={'guardrailProfileIdentifier': 'us.guardrail.v1:0'},
+        wordPolicyConfig={'managedWordListsConfig': [{'type': 'PROFANITY'}]},
+        blockedInputMessaging=("Sorry, NovaMart Support can't help with that request. I can help "
+                               "with orders, returns, shipping, warranties and account questions."),
+        blockedOutputsMessaging=("Sorry, I can't share that response. Please contact NovaMart "
+                                 "support for further help."),
+    )
+    guardrail_id = response['guardrailId']
+    print(f"  Guardrail created: {guardrail_id} (DRAFT)")
 
+    def _wait_until_ready(version: str, timeout: int = 120) -> None:
+        """Poll the guardrail until the given version reaches READY."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            status = bedrock_client.get_guardrail(
+                guardrailIdentifier=guardrail_id, guardrailVersion=version)['status']
+            if status == 'READY':
+                return
+            if status == 'FAILED':
+                raise RuntimeError(f"Guardrail {guardrail_id} version {version} failed")
+            time.sleep(3)
+        raise TimeoutError(f"Guardrail {guardrail_id} version {version} not READY after {timeout}s")
+
+    # Publish an immutable numbered version: production pins a version, never DRAFT
+    _wait_until_ready('DRAFT')
+    version_response = bedrock_client.create_guardrail_version(
+        guardrailIdentifier=guardrail_id,
+        description="v1 - NovaMart content, PII, topic and profanity policies",
+    )
+    guardrail_version = version_response['version']
+    _wait_until_ready(guardrail_version)
+    print(f"  Guardrail version published: {guardrail_id} v{guardrail_version}")
+
+    return guardrail_id, guardrail_version
 
 def deploy_to_agentcore_runtime(
     orchestrator_agent: Agent,
