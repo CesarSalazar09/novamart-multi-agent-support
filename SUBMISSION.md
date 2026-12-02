@@ -19,12 +19,36 @@
 
 ### Required evidence
 
-All screenshots are in the [`evidencias/`](evidencias/) folder.
+All screenshots are in the [`Evidences/`](Evidences/) folder.
 
 | Deliverable | File |
 |---|---|
 | All tests passed — 120 points | [`Evidences/tests-120-part1.png`](Evidences/tests-120-part1.png), [`Evidences/tests-120-part2.png`](Evidences/tests-120-part2.png) |
-| X-Ray Service Map (Trace Map) after `python src/agent_orchestrator.py test` | [`Evidences/xray-service-map.png`](Evidences/xray-service-map.png) |
+| `python src/agent_orchestrator.py test` — the 3 scenarios passing | [`Evidences/test-run-part1.png`](Evidences/test-run-part1.png) to [`Evidences/test-run-part10.png`](Evidences/test-run-part10.png) · Full log: [`Evidences/test-run-output.txt`](Evidences/test-run-output.txt) |
+| X-Ray Service Map (Trace Map) after that same test run | [`Evidences/xray-service-map.png`](Evidences/xray-service-map.png) |
+
+#### `python src/agent_orchestrator.py test` — results
+
+| Scenario | Query | Agents called (in order) | Result | X-Ray trace | Screenshots |
+|---|---|---|---|---|---|
+| 1 — Return request (CUST-001, Premium) | *I want to return my wireless headphones from order ORD-27176* | Inventory → Refund → Communication | **Approved** — 12 days ≤ 60-day Premium window, reference `RET-27176-22A719`, refund $149.99 | `1-6b0f5aaa-7eac77150717ca1f0ed413db` | part1 – part3 |
+| 2 — Policy question (CUST-002) | *What is the return policy for premium customers?* | Policy (3 KB retrievers in parallel, 8.5 s) → Communication | **60-day return window** for Premium, with eligible/ineligible items and process | `1-6b0f5acf-20dbc0a91103045898878519` | part3 – part8 |
+| 3 — Calculation (CUST-003) | *How much would 5 items at $29.99 be with a 10% discount?* | Communication | **$134.96** (5 × 29.99 = 149.95; × 0.90 = 134.955 → 134.96) | `1-6b0f5aef-5366f1cd3eb828d8c749fcf6` | part9 – part10 |
+
+Each scenario starts with `initialize_session`, calls one tool at a time, and every worker writes its result to the DynamoDB WorkflowState with an increasing `version`. The Service Map screenshot was taken right after this run (it includes the three traces above).
+
+![Test run — part 1: scenario 1, Inventory and Refund agents](Evidences/test-run-part1.png)
+![Test run — part 2: scenario 1, refund approved and Communication agent](Evidences/test-run-part2.png)
+![Test run — part 3: scenario 1 response and trace, scenario 2 start](Evidences/test-run-part3.png)
+![Test run — part 4: scenario 2, parallel retrieval start](Evidences/test-run-part4.png)
+![Test run — part 5: scenario 2, parallel retrieval end](Evidences/test-run-part5.png)
+![Test run — part 6: scenario 2, sub-agent results and synthesis](Evidences/test-run-part6.png)
+![Test run — part 7: scenario 2, Communication agent](Evidences/test-run-part7.png)
+![Test run — part 8: scenario 2 response](Evidences/test-run-part8.png)
+![Test run — part 9: scenario 3, calculation](Evidences/test-run-part9.png)
+![Test run — part 10: scenario 3 trace](Evidences/test-run-part10.png)
+
+#### Tests and Service Map
 
 ![All tests passed (part 1)](Evidences/tests-120-part1.png)
 ![All tests passed (part 2)](Evidences/tests-120-part2.png)
@@ -39,8 +63,9 @@ The Service Map shows `NovaMart-Orchestrator` connected to the four worker agent
 | Completed `src/agent_orchestrator.py` (Tasks 2, 3, 4, 6) | [`src/agent_orchestrator.py`](src/agent_orchestrator.py) |
 | Three Bedrock Knowledge Bases, synced (Task 5) | Verified by `tests/test_agent.py task5`; IDs in `.env` |
 | Populated `.env` (KB IDs, AgentCore Runtime ARN, guardrail ID + numbered version) | [`.env`](.env) — contains resource IDs only, no credentials |
-| X-Ray Service Map screenshot | [`evidencias/xray-service-map.png`](evidencias/xray-service-map.png) |
-| 120-point test run screenshot | [`evidencias/tests-120-part1.png`](evidencias/tests-120-part1.png), [`evidencias/tests-120-part2.png`](evidencias/tests-120-part2.png) |
+| `python src/agent_orchestrator.py test` screenshots | [`Evidences/test-run-part1.png`](Evidences/test-run-part1.png) … [`test-run-part10.png`](Evidences/test-run-part10.png), log [`Evidences/test-run-output.txt`](Evidences/test-run-output.txt) |
+| X-Ray Service Map screenshot | [`Evidences/xray-service-map.png`](Evidences/xray-service-map.png) |
+| 120-point test run screenshot | [`Evidences/tests-120-part1.png`](Evidences/tests-120-part1.png), [`Evidences/tests-120-part2.png`](Evidences/tests-120-part2.png) |
 
 ---
 
